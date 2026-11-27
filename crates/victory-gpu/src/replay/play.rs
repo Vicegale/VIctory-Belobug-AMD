@@ -793,6 +793,16 @@ impl Player {
                 Flags: D3D12_HEAP_FLAGS(h.flags & !DROP),
             };
             let mut heap: Option<ID3D12Heap> = None;
+            tracing::debug!(
+                id = h.id,
+                size = h.size,
+                alignment = h.alignment,
+                kind = desc.Properties.Type.0,
+                pages = desc.Properties.CPUPageProperty.0,
+                pool = desc.Properties.MemoryPoolPreference.0,
+                flags = format_args!("{:#x}", desc.Flags.0),
+                "replay: a heap"
+            );
             // SAFETY: plain creation.
             unsafe { self.device.CreateHeap(&desc, &mut heap) }
                 .with_context(|| format!("heap {}", h.id))?;
@@ -816,6 +826,16 @@ impl Player {
             // them read nothing, or hung the card.
             desc.Flags &= !D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER;
             let mut made: Option<ID3D12Resource> = None;
+            tracing::debug!(
+                index,
+                dimension = r.desc.dimension,
+                width = r.desc.width,
+                height = r.desc.height,
+                format = desc.Format.0,
+                flags = format_args!("{:#x}", desc.Flags.0),
+                place = ?r.place,
+                "replay: a resource"
+            );
             let clear: Option<D3D12_CLEAR_VALUE> = r.clear.map(|c| {
                 // SAFETY: 20 bytes that were a clear value.
                 unsafe { std::mem::transmute::<[u32; 5], D3D12_CLEAR_VALUE>(c) }
