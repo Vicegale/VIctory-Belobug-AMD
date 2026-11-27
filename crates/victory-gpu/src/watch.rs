@@ -2059,13 +2059,14 @@ fn own_placeholders() -> bool {
 }
 
 /// Whether we run under Wine (its ntdll exports `wine_get_version`).
-fn host_is_wine() -> bool {
+pub(crate) fn host_is_wine() -> bool {
     use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+    static WINE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     // SAFETY: plain lookups in ntdll, which is always loaded.
-    unsafe {
+    *WINE.get_or_init(|| unsafe {
         let ntdll = GetModuleHandleA(c"ntdll.dll".as_ptr().cast());
         !ntdll.is_null() && GetProcAddress(ntdll, c"wine_get_version".as_ptr().cast()).is_some()
-    }
+    })
 }
 
 /// The runtime made `[at, at + len)` a placeholder reservation for the

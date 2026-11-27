@@ -195,6 +195,75 @@ pub(super) unsafe fn remove(this: *mut c_void) {
     }
 }
 
+/// Whether [`with_own_tables`] gives objects their own tables back for a
+/// call (`VICTORY_RECORD_OWN_TABLES`: unset, under Wine only; `1` always;
+/// `0` never).
+fn own_tables() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| match std::env::var("VICTORY_RECORD_OWN_TABLES").as_deref().map(str::trim) {
+        Ok("1") => true,
+        Ok("0") => false,
+        _ => crate::watch::host_is_wine(),
+    })
+}
+
+/// Runs `f` with each of `objects` pointing at its own method table, not at
+/// its shim, and puts the shims back after: for a D3D12 that tells its
+/// objects by their table. vkd3d-proton takes a list given to
+/// `ExecuteCommandLists` for its own only if it points at vkd3d-proton's
+/// table; a list with a shim came out as nothing there, and the call read
+/// at 0x2b20 (every submission once the recorder was on, under Proton).
+/// Off on Windows ([`own_tables`]), whose D3D12 calls objects only through
+/// their tables.
+///
+/// # Safety
+/// Each object is live, and no other thread calls it meanwhile (closed
+/// lists being executed).
+pub(super) unsafe fn with_own_tables<R>(objects: &[*mut c_void], f: impl FnOnce() -> R) -> R {
+    if !own_tables() {
+        return f();
+    }
+    // SAFETY: the caller's.
+    unsafe { own_tables_for(objects, f) }
+}
+
+/// [`with_own_tables`] whatever the host.
+///
+/// # Safety
+/// As [`with_own_tables`].
+unsafe fn own_tables_for<R>(objects: &[*mut c_void], f: impl FnOnce() -> R) -> R {
+    let swapped: Vec<(*mut c_void, usize, usize)> = {
+        let made = MADE.lock().unwrap_or_else(|e| e.into_inner());
+        objects
+            .iter()
+            .filter(|o| !o.is_null())
+            .filter_map(|&o| {
+                // SAFETY: the caller's: live objects.
+                let at = unsafe { table(o) };
+                made.contains(&at).then(|| {
+                    // SAFETY: it points into a shim of ours.
+                    let own = unsafe { (*shim(o)).orig } as usize;
+                    (o, at, own)
+                })
+            })
+            .collect()
+    };
+    for &(o, _, own) in &swapped {
+        // SAFETY: the object's first word, its table's address.
+        unsafe { o.cast::<usize>().write(own) };
+    }
+    let r = f();
+    for &(o, at, own) in &swapped {
+        // SAFETY: as above; one the call gave another table keeps it.
+        unsafe {
+            if table(o) == own {
+                o.cast::<usize>().write(at);
+            }
+        }
+    }
+    r
+}
+
 /// Classes of [`uncounted`] calls.
 pub(super) const LIST: usize = 0;
 pub(super) const DEVICE: usize = 1;
@@ -344,6 +413,31 @@ mod tests {
             remove(this);
             assert!(std::ptr::eq(a.vtbl, &other));
             assert_eq!(call(&mut a, 0), 115);
+        }
+    }
+
+    /// For a call, hooked objects point at their own tables (what a D3D12
+    /// that tells its objects by their table, vkd3d-proton, sees); after it,
+    /// at their shims again. Objects without a shim, and null, are left.
+    #[test]
+    fn objects_have_their_own_tables_for_a_call() {
+        let vtbl = Vtbl {
+            methods: [add as *const () as usize; 8],
+        };
+        let mut a = Object { vtbl: &vtbl, value: 1 };
+        let mut b = Object { vtbl: &vtbl, value: 2 };
+        let (pa, pb) = ((&raw mut a).cast::<c_void>(), (&raw mut b).cast::<c_void>());
+        // SAFETY: the test's own objects, used by this thread alone.
+        unsafe {
+            assert!(install(pa, std::ptr::null(), |t| t[1] = double as *const () as usize));
+            let shim = table(pa);
+            assert!(ours(pa) && !ours(pb));
+            let own = &raw const vtbl as usize;
+            let seen = own_tables_for(&[pa, pb, std::ptr::null_mut()], || (table(pa), table(pb)));
+            assert_eq!(seen, (own, own), "both point at the real table during the call");
+            assert_eq!(table(pa), shim, "the shim is back after it");
+            assert_eq!(table(pb), own);
+            remove(pa);
         }
     }
 }
