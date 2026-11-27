@@ -173,7 +173,9 @@ fn write(bytes: &mut [u8], at: usize, v: &[u8]) -> Result<(), PrepareError> {
     Ok(())
 }
 
-#[cfg(test)]
+// The tests patch the test binary itself, so they run where it is a PE
+// image: on Windows.
+#[cfg(all(test, windows))]
 mod tests {
     use super::*;
 
@@ -241,7 +243,6 @@ mod tests {
         }
     }
 
-    #[cfg(windows)]
     #[test]
     fn windows_assigns_static_tls_to_a_prepared_dll() {
         // Model a title DLL using our own linked image. Loading a DLL leaves
