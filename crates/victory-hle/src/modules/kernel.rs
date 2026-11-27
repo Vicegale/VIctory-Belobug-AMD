@@ -415,6 +415,10 @@ pub extern "C" fn __p___argv() -> *mut *mut *mut c_char {
 /// host's scheduler took pity, and the loading that waits for it with it
 /// (run stream-3: loads seen to be done 1.1 s late on average, 4.8 s at
 /// worst). `VICTORY_TITLE_PRIORITIES=0`: as the title sets them.
+#[cfg_attr(
+    all(not(windows), not(test)),
+    expect(dead_code, reason = "the host is told on Windows only")
+)]
 fn title_priority(asked: i32) -> i32 {
     const IDLE: i32 = -15;
     const LOWEST: i32 = -2;
@@ -426,6 +430,7 @@ fn title_priority(asked: i32) -> i32 {
 }
 
 /// [`title_priority`].
+#[cfg(windows)]
 pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> i32 {
     static AS_SET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let as_set = *AS_SET.get_or_init(|| std::env::var_os("VICTORY_TITLE_PRIORITIES").is_some_and(|v| v == "0"));
@@ -435,7 +440,8 @@ pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> 
 }
 
 pub(crate) fn module() -> HleModule {
-    HleModule {
+    #[cfg_attr(not(windows), expect(unused_mut, reason = "Windows adds an export"))]
+    let mut module = HleModule {
         name: "kernel",
         dlls: &[
             "kernel32.dll",
@@ -468,9 +474,11 @@ pub(crate) fn module() -> HleModule {
             hle_export!(_invalid_parameter_noinfo_noreturn),
             hle_export!(TerminateProcess),
             hle_export!(SetUnhandledExceptionFilter),
-            hle_export!(SetThreadPriority),
         ],
-    }
+    };
+    #[cfg(windows)]
+    module.exports.push(hle_export!(SetThreadPriority));
+    module
 }
 
 /// The return addresses above the caller, as `module+rva`, for logs.
