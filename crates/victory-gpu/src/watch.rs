@@ -2030,10 +2030,85 @@ fn known_holes() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_KNOWN_HOLES").is_none_or(|v| v != "0") && light())
 }
 
+/// The placeholder reservations the runtime made for the title, as it made
+/// them ([`title_memory_placeholder`]): a bit per block, for [`placeholder`]
+/// to answer without the kernel, and where each reservation ends, to forget
+/// it when it is released. A block leaves the set when memory is allocated
+/// or committed over it, or freed; it never joins otherwise, so the set says
+/// "placeholder" of nothing the kernel would not.
+static OWN_PLACEHOLDERS: Bits = Bits::new();
+static OWN_RESERVATIONS: Mutex<BTreeMap<usize, usize>> = Mutex::new(BTreeMap::new());
+
+/// Whether [`placeholder`] answers from [`OWN_PLACEHOLDERS`] first
+/// (`VICTORY_OWN_PLACEHOLDERS`: unset, under Wine only; `1` always; `0`
+/// never, the kernel is asked as before).
+///
+/// Wine answers neither `MemoryRegionInformationEx` (class 7:
+/// `STATUS_INVALID_INFO_CLASS`) nor the placeholder bit of class 3, so there
+/// no hole was known for a placeholder ([`known_holes`]) and every hole was
+/// asked about at every guarding: 4,700-5,700 `VirtualQuery` a frame, each
+/// under Wine's one virtual-memory lock, 87 of the 95 samples of
+/// `VirtualQuery` in a profile of the first cutscene (Proton, RTX 5080).
+fn own_placeholders() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| match std::env::var("VICTORY_OWN_PLACEHOLDERS").as_deref().map(str::trim) {
+        Ok("1") => true,
+        Ok("0") => false,
+        _ => host_is_wine(),
+    })
+}
+
+/// Whether we run under Wine (its ntdll exports `wine_get_version`).
+fn host_is_wine() -> bool {
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+    // SAFETY: plain lookups in ntdll, which is always loaded.
+    unsafe {
+        let ntdll = GetModuleHandleA(c"ntdll.dll".as_ptr().cast());
+        !ntdll.is_null() && GetProcAddress(ntdll, c"wine_get_version".as_ptr().cast()).is_some()
+    }
+}
+
+/// The runtime made `[at, at + len)` a placeholder reservation for the
+/// title (`xmem`): its blocks are placeholders until memory is allocated or
+/// committed over them, or the reservation is released.
+pub fn title_memory_placeholder(at: usize, len: usize) {
+    if len == 0 {
+        return;
+    }
+    let end = at.saturating_add(len);
+    (at / BLOCK..end.div_ceil(BLOCK)).for_each(|block| OWN_PLACEHOLDERS.set(block));
+    OWN_RESERVATIONS.lock().unwrap_or_else(|e| e.into_inner()).insert(at, end);
+}
+
+/// The reservation the runtime made at `at` is released by a way of its own
+/// (not the title's `VirtualFree`, which tells [`title_memory_freed`]).
+pub fn title_memory_placeholder_gone(at: usize) {
+    forget_own_placeholders(at, 0);
+}
+
+/// `[at, at + len)` is no longer placeholder memory; `len` 0: the whole
+/// reservation that starts at `at`, if it is one of ours.
+fn forget_own_placeholders(at: usize, len: usize) {
+    let end = if len == 0 {
+        match OWN_RESERVATIONS.lock().unwrap_or_else(|e| e.into_inner()).remove(&at) {
+            Some(end) => end,
+            None => return,
+        }
+    } else {
+        at.saturating_add(len)
+    };
+    // (A block partly covered is no whole placeholder: forgotten too. The
+    // kernel is asked of it, as before.)
+    (at / BLOCK..end.div_ceil(BLOCK)).for_each(|block| OWN_PLACEHOLDERS.clear(block));
+}
+
 /// Whether `block` lies in a placeholder: a reservation in which pages come
 /// to be only by mapping a view (or an allocation) in its place, which an
 /// ordinary commit cannot do.
 fn placeholder(block: usize) -> bool {
+    if own_placeholders() && OWN_PLACEHOLDERS.any(block, block + 1) {
+        return true;
+    }
     /// `MEMORY_REGION_INFORMATION` (ntddk).
     #[repr(C)]
     #[derive(Default)]
@@ -2078,7 +2153,11 @@ fn placeholder(block: usize) -> bool {
 /// The runtime gave the title memory at `[at, at + len)`, allocated or
 /// committed: what was known of holes there is asked again.
 pub fn title_memory_allocated(at: usize, len: usize) {
-    if len == 0 || !known_holes() {
+    if len == 0 {
+        return;
+    }
+    forget_own_placeholders(at, len);
+    if !known_holes() {
         return;
     }
     let g = guards();
@@ -3657,6 +3736,7 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
 /// was noted of its blocks (guarded, clean, absent) would be taken for true
 /// of the next memory at the address.
 pub fn title_memory_freed(at: usize, len: usize) {
+    forget_own_placeholders(at, len);
     if len != 0 {
         forget_views(at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
     } else if VIEWS.any(at / BLOCK, at / BLOCK + 1) {
@@ -3961,6 +4041,34 @@ mod tests {
         MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
     };
     const MEM_WRITE_WATCH: u32 = 0x20_0000;
+
+    /// The runtime's own record of its placeholders (what Wine cannot say):
+    /// set as made, forgotten where memory is allocated over them, and
+    /// whole when the reservation is released either way.
+    #[test]
+    fn own_placeholders_are_forgotten_when_allocated_over_or_released() {
+        // Addresses for the record alone: nothing is mapped there.
+        let at = 0x7a00_0000_0000usize;
+        let first = at / BLOCK;
+        let blocks = |n: usize| (first..first + n).map(|b| OWN_PLACEHOLDERS.any(b, b + 1)).collect::<Vec<_>>();
+        title_memory_placeholder(at, 4 * BLOCK);
+        assert_eq!(blocks(5), [true, true, true, true, false]);
+        title_memory_allocated(at + BLOCK, BLOCK);
+        assert_eq!(blocks(4), [true, false, true, true]);
+        title_memory_freed(at, 0);
+        assert_eq!(blocks(4), [false; 4]);
+        // Released by the runtime's own way.
+        let other = at + 64 * BLOCK;
+        title_memory_placeholder(other, 2 * BLOCK);
+        assert!(OWN_PLACEHOLDERS.any(other / BLOCK, other / BLOCK + 2));
+        title_memory_placeholder_gone(other);
+        assert!(!OWN_PLACEHOLDERS.any(other / BLOCK, other / BLOCK + 2));
+        // Not one of ours: nothing to forget, nothing forgotten.
+        title_memory_placeholder(other, BLOCK);
+        title_memory_placeholder_gone(other + BLOCK);
+        assert!(OWN_PLACEHOLDERS.any(other / BLOCK, other / BLOCK + 1));
+        title_memory_placeholder_gone(other);
+    }
 
     #[test]
     fn written_pages_are_reported_to_every_asker() {
