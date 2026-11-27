@@ -51,16 +51,33 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --workspace --all-features --locked -- --test-threads=1
 
+  # The portable parts (the translator, the PE reader, the command model,
+  # the offline CLI) build and pass their tests off Windows too; this keeps
+  # them that way. The Windows-only code is behind `cfg(windows)`, so a new
+  # Windows call outside such a gate fails here. Warnings are not denied:
+  # code that only Windows uses still warns as unused here.
+  test-linux:
+    name: Linux build and tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --workspace --locked
+      - run: cargo test --workspace --all-features --locked -- --test-threads=1
+
   check:
-    needs: [clippy, test-default, test-diagnostics]
+    needs: [clippy, test-default, test-diagnostics, test-linux]
     if: always()
     runs-on: windows-latest
     timeout-minutes: 60
     steps:
-      - name: Require all three jobs to pass
+      - name: Require all four jobs to pass
         run: |
           if ('${{ needs.clippy.result }}' -ne 'success' -or
               '${{ needs.test-default.result }}' -ne 'success' -or
-              '${{ needs.test-diagnostics.result }}' -ne 'success') {
+              '${{ needs.test-diagnostics.result }}' -ne 'success' -or
+              '${{ needs.test-linux.result }}' -ne 'success') {
             exit 1
           }
